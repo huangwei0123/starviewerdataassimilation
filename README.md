@@ -13,7 +13,7 @@ This is research code. The forecast model that grew out of it is in [aiweathermo
 | Part | Observations | State |
 |---|---|---|
 | `test/` 3D-Var and sounding scripts | **Real** (NNJA-AI) | Run end to end; idealized background, small regional grid |
-| `traditional/` global 3D-Var | **Real** (NNJA-AI radiosondes) | Prototype; tested on one real case, results below |
+| `traditional/` global 3D-Var | **Real** (NNJA-AI radiosondes, AMSU-A) | Prototype; tested on one real case, results below |
 | `bmatrix/` | Not applicable | Standalone tools; the 3D-Var scripts do not read their output yet |
 | `aida/` neural network | **Synthetic** | Prototype; no assimilation skill is claimed |
 
@@ -23,10 +23,10 @@ This is research code. The forecast model that grew out of it is in [aiweathermo
 |---|---|---|---|
 | Surface stations | `conv-adpsfc-NC000001` | `test/3dvar_spatial.py` | Assimilated |
 | Radiosondes | `conv-adpupa-NC002001` | `test/da_sounding.py`, `test/3dvar_spatial_vertical.py`, `traditional/` | Assimilated |
-| **AMSU-A satellite radiances** (15 channels) | `amsua-1bamua-NC021023` | `traditional/fetch_nnja_obs.py` | Downloaded and prepared; not assimilated yet |
+| **AMSU-A satellite radiances** (15 channels) | `amsua-1bamua-NC021023` | `traditional/` | Assimilated (channels 6 to 8), experimental: does not improve the analysis yet |
 | **ATMS satellite radiances** | `atms-atms-NC021203` | `test/check-atms.py` | Downloaded only; the script does not extract the radiances yet |
 
-Assimilating the real satellite radiances is the next goal. The satellite operators in `aida/` have only been used with synthetic radiances so far.
+The satellite operators in `aida/` have only been used with synthetic radiances so far.
 
 ## Quick start: 3D-Var on real observations
 
@@ -64,7 +64,7 @@ J(v) = 1/2 v^T v + 1/2 (d - H L v)^T R^-1 (d - H L v),    d = y - H(x_b)
 | Domain | Regional, surface | Regional, 5 pressure levels | Global, 32 height levels |
 | Variables | T | T | p, T, u, v, q |
 | Background | Idealized | Standard atmosphere | GFS 6 h forecast |
-| Observations | Surface stations | Radiosondes | Radiosondes |
+| Observations | Surface stations | Radiosondes | Radiosondes, optional AMSU-A |
 | B matrix | Gaussian with Gaspari-Cohn localization | Horizontal and vertical parts combined by Kronecker product | Fixed variances with Gaussian correlations |
 | Quality control | Valid-value filter | Innovation check (5 sigma) | Reported quality marks and domain filter |
 | Minimizer | L-BFGS-B | L-BFGS-B | L-BFGS-B |
@@ -80,7 +80,7 @@ python run_gfs_3dvar_pipeline.py \
   --output gfs.20230701.t12z.1p00.anal.nc
 ```
 
-Observations within 3 hours of the analysis time are used (`--half_window` changes this). Each one is placed at its reported geopotential height and interpolated from the eight surrounding grid points. Without `--skip_amsua`, the first script also downloads AMSU-A radiances, but the 3D-Var does not assimilate them yet.
+Observations within 3 hours of the analysis time are used (`--half_window` changes this). Each one is placed at its reported geopotential height and interpolated from the eight surrounding grid points.
 
 **Check on one real case** (2023-07-01 12 UTC, 1-degree GFS background). A random 20% of the radiosonde stations were held back, and the analysis was compared with them. This is a single case, not a measure of general skill.
 
@@ -93,6 +93,24 @@ Observations within 3 hours of the analysis time are used (`--half_window` chang
 | Specific humidity (g/kg) | 0.81 | 0.77 |
 
 The analysis is further from the GFS analysis than the background is, which is expected of a system with one observation type and an untuned B matrix.
+
+### AMSU-A radiances (experimental)
+
+Leave out `--skip_amsua` in the first command and add `--amsua amsua_NC021023.nc` to the second. `traditional/amsua.py` then:
+
+1. simulates channels 6, 7 and 8 as a weighted mean of the temperature profile, with weights fitted to real radiances from another day (2023-06-28);
+2. removes the median bias of each satellite and scan position;
+3. rejects failed channels by their noise, such as channel 8 on NOAA-19;
+4. thins the data to one radiance per channel in each box of about 220 km.
+
+**It does not improve the analysis yet.** RMS temperature difference from held-back radiosonde stations (K):
+
+| Case | Background | Radiosondes only | Radiosondes and AMSU-A |
+|---|---|---|---|
+| 2023-07-01 12 UTC | 1.66 | 1.47 | 1.51 |
+| 2023-07-08 12 UTC | 1.61 | 1.44 | 1.47 |
+
+After bias correction, the satellite departures (about 0.4 K) are almost unrelated to those of nearby radiosondes: correlations are near 0 for channels 6 and 7, and 0.11 to 0.15 for channel 8. This points to the simplified operator as the main error. The next step is a real radiative transfer model.
 
 Run the tests with `pytest traditional`.
 
@@ -164,7 +182,7 @@ In `test/3dvar_spatial_vertical.py`:
 1. Add a background check and balance constraints to `traditional/`, and test more cases.
 2. Feed AIDA the real NNJA-AI observations.
 3. Train AIDA on a 6 h forecast as background and the analysis as target.
-4. Assimilate the real AMSU-A radiances, then ATMS, and use the estimated B matrix in the 3D-Var.
+4. Replace the simplified AMSU-A operator with a radiative transfer model such as RTTOV or CRTM, then add ATMS. Use the estimated B matrix in the 3D-Var.
 5. Verify against independent observations, with 3D-Var as the baseline.
 
 ## Repository layout

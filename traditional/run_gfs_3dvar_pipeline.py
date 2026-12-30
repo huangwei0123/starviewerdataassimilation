@@ -12,6 +12,7 @@ import scipy.optimize as opt
 import scipy.sparse as sp
 from scipy.ndimage import gaussian_filter
 import xarray as xr
+from amsua import ingest_amsua
 
 STATE_VARS = ["p", "t", "u", "v", "q"]
 
@@ -123,6 +124,25 @@ def interpolation_matrix(obs_lat, obs_lon, obs_z, lats_grid, lons_grid, heights_
     return matrix, k[3] & i[3] & j[3]
 
 
+def horizontal_matrix(obs_lat, obs_lon, lats_grid, lons_grid):
+    """Sparse bilinear interpolation from the (lat, lon) grid to observations, and an inside-grid mask."""
+    matrix, inside = interpolation_matrix(
+        obs_lat, obs_lon, np.zeros(len(obs_lat)), lats_grid, lons_grid, np.array([0.0, 1.0])
+    )
+    matrix = matrix[:, : len(lats_grid) * len(lons_grid)]
+    matrix.eliminate_zeros()
+    return matrix, inside
+
+
+def merge_obs(first, second):
+    """Joins two sets of observations of the same variable."""
+    return {
+        "H": sp.vstack([first["H"], second["H"]], format="csr"),
+        "d": np.concatenate([first["d"], second["d"]]),
+        "error": np.concatenate([first["error"], second["error"]]),
+    }
+
+
 def ingest_conventional_obs(conv_path, xb_dict, lats_grid, lons_grid, heights_grid):
     """
     Reads observations and builds, for each variable, the innovation y - H(x_b) and linear operator H.
@@ -165,7 +185,8 @@ def ingest_conventional_obs(conv_path, xb_dict, lats_grid, lons_grid, heights_gr
 
         innovation = obs["observation_value"].to_numpy(dtype=np.float64) - hx
         conv_obs[var] = {"H": H.tocsr(), "d": innovation, "error": obs["observation_error"].to_numpy(dtype=np.float64)}
-        print(f"  -> {var}: {len(obs):6d} obs | y - H(x_b): mean {innovation.mean():10.4g}, rms {np.sqrt(np.mean(innovation**2)):10.4g}")
+        rms = np.sqrt(np.mean(innovation**2))
+        print(f"  -> {var}: {len(obs):6d} obs | y - H(x_b): mean {innovation.mean():10.4g}, rms {rms:10.4g}")
 
     if not conv_obs:
         raise ValueError(f"No observations in '{conv_path}' fall inside the background grid.")
@@ -261,21 +282,25 @@ def run_3dvar(xb_dict, conv_obs, lons_grid, maxiter=30):
 def main():
     parser = argparse.ArgumentParser(description="Run GFS 3D-Var Pipeline in Z-Level Coordinates")
     parser.add_argument("--bg", type=str, required=True, help="Background NetCDF file")
-    parser.add_argument("--conv", type=str, required=True, help="Conventional obs NetCDF file")
-    parser.add_argument("--amsua", type=str, default=None, help="AMSU-A NetCDF file (not assimilated yet)")
+    parser.add_argument("--conv", type=str, default=None, help="Conventional obs NetCDF file")
+    parser.add_argument("--amsua", type=str, default=None, help="AMSU-A NetCDF file")
     parser.add_argument("--output", type=str, default="gfs.20230701.t12z.1p00.anal.nc", help="Output NetCDF file")
     parser.add_argument("--maxiter", type=int, default=30, help="Max iterations")
 
     args = parser.parse_args()
+    if not (args.conv or args.amsua):
+        parser.error("give --conv, --amsua or both")
 
     xb_dict, lats, lons, heights = load_background(args.bg)
 
+    obs = {}
+    if args.conv:
+        obs = ingest_conventional_obs(args.conv, xb_dict, lats, lons, heights)
     if args.amsua:
-        print("  -> Note: AMSU-A radiances are not assimilated yet; ignoring --amsua.")
+        amsua = ingest_amsua(args.amsua, xb_dict, horizontal_matrix, lats, lons)
+        obs["t"] = merge_obs(obs["t"], amsua) if "t" in obs else amsua
 
-    conv_obs = ingest_conventional_obs(args.conv, xb_dict, lats, lons, heights)
-
-    xa_dict, n_iters = run_3dvar(xb_dict, conv_obs, lons, maxiter=args.maxiter)
+    xa_dict, n_iters = run_3dvar(xb_dict, obs, lons, maxiter=args.maxiter)
 
     print(f"\n[4/4] Exporting analysis output to: '{args.output}'")
 

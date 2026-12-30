@@ -23,12 +23,6 @@ CONV_ERROR_DEFAULTS = {
     "p": 100.0,    # Pressure observation error (Pa)
 }
 
-# AMSU-A Channel Observation Errors (K) for Channels 1 to 15
-AMSUA_CHANNEL_ERRORS = np.array([
-    2.5, 2.2, 2.0, 0.6, 0.3, 0.2, 0.2, 0.2, 0.3, 0.4, 0.6, 0.8, 1.2, 1.5, 2.5
-], dtype=np.float32)
-
-
 # Geopotential (m^2/s^2) to geopotential height (m)
 GRAVITY = 9.80665
 
@@ -129,84 +123,42 @@ def fetch_conv_adpupa(catalog: DataCatalog, target_dt: datetime, half_window_h: 
 
 def fetch_amsua(catalog: DataCatalog, target_dt: datetime, half_window_h: float) -> xr.Dataset:
     print(f"\n[2/2] Fetching AMSU-A radiances (NC021023) for {target_dt:%Y-%m-%d %H:%M} UTC...")
+    df = load_time_window(catalog, "amsua-1bamua-NC021023", target_dt, half_window_h)
+    if df.empty:
+        raise ValueError("No AMSU-A radiances in the time window.")
 
-    try:
-        df = load_time_window(catalog, "amsua-1bamua-NC021023", target_dt, half_window_h)
+    # BRITCSTC.CSTC_* are cold space corrections, not brightness temperatures
+    tb = df[[f"BRITCSTC.TMBR_{ch:05d}" for ch in range(1, 16)]].to_numpy(dtype=np.float32)
+    print(f"  -> Extracted {len(tb)} AMSU-A radiance profiles (15 channels).")
 
-        if df.empty:
-            print("  -> No matching AMSU-A radiance records found.")
-            return None
+    offset_h = (pd.to_datetime(df["OBS_TIMESTAMP"], utc=True) - pd.Timestamp(target_dt)).dt.total_seconds() / 3600.0
 
-        lat_col = next((c for c in df.columns if str(c).upper() in ["LAT", "LATITUDE", "CLAT"]), None)
-        lon_col = next((c for c in df.columns if str(c).upper() in ["LON", "LONGITUDE", "CLON"]), None)
-        sat_col = next((c for c in df.columns if str(c).upper() in ["SAID", "SAT_ID", "SATID"]), None)
+    def field(values, dtype, **attrs):
+        return ("obs_idx", np.asarray(values, dtype=dtype), attrs)
 
-        tb_cols = []
-        for col in df.columns:
-            s_col = str(col)
-            # Not "BRIT": BRITCSTC.CSTC_* are cold space corrections, not brightness temperatures
-            if any(k in s_col.upper() for k in ["TMBR", "T2MB"]):
-                if not any(sub in s_col.upper() for sub in ["QCPR", "QMAT", "CHN", "NUM"]):
-                    tb_cols.append(col)
-
-        tb_matrix = None
-        if tb_cols:
-            def get_chan_num(c):
-                nums = re.findall(r"\d+", str(c))
-                return int(nums[-1]) if nums else 0
-
-            tb_cols = sorted(tb_cols, key=get_chan_num)
-            if len(tb_cols) >= 15:
-                tb_matrix = df[tb_cols].values.astype(np.float32)
-
-        if tb_matrix is None:
-            single_tb_col = next((c for c in df.columns if str(c).upper() in ["TMBR", "T2MB", "TB"]), None)
-            if single_tb_col is not None:
-                first_valid = df[single_tb_col].dropna()
-                if not first_valid.empty and isinstance(first_valid.iloc[0], (list, np.ndarray)):
-                    tb_matrix = np.vstack(df[single_tb_col].values).astype(np.float32)
-
-        if tb_matrix is None:
-            print("  -> Could not locate AMSU-A brightness temperature matrix.")
-            return None
-
-        n_obs, n_chan = tb_matrix.shape
-        err_row = AMSUA_CHANNEL_ERRORS if n_chan == 15 else np.full(n_chan, 1.0, dtype=np.float32)
-        err_matrix = np.tile(err_row, (n_obs, 1))
-
-        data_vars = {
-            "tb": (("obs_idx", "channel"), tb_matrix),
-            "tb_error": (("obs_idx", "channel"), err_matrix),
-            "observation_error": (("obs_idx", "channel"), err_matrix),
-        }
-
-        if sat_col is not None:
-            data_vars["sat_id"] = ("obs_idx", df[sat_col].values.astype(str))
-
-        lat_data = df[lat_col].values.astype(np.float32) if lat_col else np.zeros(n_obs, dtype=np.float32)
-        lon_data = df[lon_col].values.astype(np.float32) if lon_col else np.zeros(n_obs, dtype=np.float32)
-
-        print(f"  -> Extracted {n_obs} AMSU-A radiance profiles ({n_chan} channels) with observation errors.")
-
-        return xr.Dataset(
-            data_vars,
-            coords={
-                "latitude": ("obs_idx", lat_data),
-                "longitude": ("obs_idx", lon_data),
-                "channel": np.arange(1, n_chan + 1),
-            },
-        )
-
-    except Exception as e:
-        print(f"  -> Error fetching AMSU-A data: {e}")
-        return None
+    return xr.Dataset(
+        {
+            "tb": (("obs_idx", "channel"), tb, {"units": "K", "long_name": "Brightness temperature"}),
+            "sat_id": field(df["SAID"], np.int32, long_name="WMO satellite identifier"),
+            "scan_position": field(df["FOVN"], np.int32, long_name="Field of view number, 1 to 30"),
+            "zenith_angle": field(df["SAZA"], np.float32, units="degrees"),
+            "surface_height": field(df["HOLS"], np.float32, units="m"),
+            "time_offset": field(offset_h, np.float32, units="hours", long_name="Time from the analysis"),
+        },
+        coords={
+            "latitude": field(df["LAT"], np.float32),
+            "longitude": field(df["LON"], np.float32),
+            "channel": np.arange(1, 16),
+        },
+        attrs={"analysis_time": f"{target_dt:%Y-%m-%dT%H:%M:%SZ}", "half_window_hours": half_window_h},
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description="Download NNJA-AI Observations with Errors for GFS 3D-Var")
     parser.add_argument("--datetime", type=str, default="2023-07-01T12:00:00")
     parser.add_argument("--half_window", type=float, default=3.0, help="Hours either side of --datetime to accept")
-    parser.add_argument("--skip_amsua", action="store_true", help="Do not download AMSU-A (not yet assimilated)")
+    parser.add_argument("--skip_amsua", action="store_true", help="Do not download AMSU-A radiances")
     parser.add_argument("--out_conv", type=str, default="conv_adpupa_NC002001.nc")
     parser.add_argument("--out_amsua", type=str, default="amsua_NC021023.nc")
 
@@ -223,9 +175,8 @@ def main():
         return
 
     amsua_ds = fetch_amsua(catalog, target_dt, args.half_window)
-    if amsua_ds is not None:
-        amsua_ds.to_netcdf(args.out_amsua)
-        print(f"  -> Saved AMSU-A radiance observations to '{args.out_amsua}'\n")
+    amsua_ds.to_netcdf(args.out_amsua)
+    print(f"  -> Saved AMSU-A radiance observations to '{args.out_amsua}'\n")
 
 
 if __name__ == "__main__":
