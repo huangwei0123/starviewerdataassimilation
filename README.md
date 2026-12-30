@@ -1,151 +1,159 @@
-# starviewerdataassimilation
-echo "# starviewerdataassimilation" >> README.md
-git init
-git add README.md
-git commit -m "first commit"
-git branch -M develop
-git remote add origin https://github.com/weihuang-jedi/starviewerdataassimilation.git
-git push -u origin develop
+# StarViewer Data Assimilation
 
-0. setup env
+Experiments in atmospheric data assimilation (DA), from classical 3D-Var to a graph neural network. The repository has three parts:
 
-   EAGLEhome=/scratch5/purged/Wei.Huang/src/EAGLE
-   source ${EAGLEhome}/conda/etc/profile.d/conda.sh
-   eval "$(mamba shell hook --shell bash)"
-   mamba activate anemoi
+1. **3D-Var prototypes on real observations.** Small, readable Python scripts that assimilate surface and radiosonde reports from the [NOAA-NASA Joint Archive](https://psl.noaa.gov/data/nnja_obs/) (NNJA), using Brightband's AI-ready version and the [`nnja-ai`](https://github.com/brightbandtech/nnja-ai) package.
+2. **Background error covariance tools.** Estimates of the B matrix from forecast differences, analyses or an ensemble.
+3. **AIDA, a neural network DA prototype.** A graph neural network on an icosahedral mesh that predicts the analysis increment, with differentiable satellite operators in its training loss.
 
-1. build graph mesh
+This is research code. The forecast model that grew out of it is in [aiweathermodel](https://github.com/huangwei0123/aiweathermodel).
 
-   for lvl in 0 1 2 3 4 5 6
-   do
-      python build_icosahedral_mesh.py -k ${lvl} -o graph-grid
-   done
+## Status
 
-   python build_icosahedral_hierarchy.py -k 6 -o graph-grid
+| Part | Observations | State |
+|---|---|---|
+| `test/` 3D-Var and sounding scripts | **Real** (NNJA-AI) | Run end to end; idealized background, small regional grid |
+| `traditional/` global 3D-Var | **Real** (NNJA-AI radiosondes) | Prototype; has known errors in observation placement, listed below |
+| `bmatrix/` | Not applicable | Standalone tools; the 3D-Var scripts do not read their output yet |
+| `aida/` neural network | **Synthetic** | Prototype; no assimilation skill is claimed |
 
-2. check connection
+## Quick start: 3D-Var on real observations
 
-   python check_pt_graph.py -f graph-grid/icosahedral_edge_index_m6.pt
-   python verify_boundary_connectivity.py
+This needs only [`uv`](https://docs.astral.sh/uv/) and an internet connection. It downloads one day of data from a public bucket, with no account needed.
 
-3. append static geography data to mesh
+```bash
+git clone https://github.com/weihuang-jedi/starviewerdataassimilation.git
+cd starviewerdataassimilation
 
-   for lvl in 0 1 2 3 4 5 6
-   do
-      python append_static_to_icosahedral.py \
-         --mesh graph-grid/global_icosahedral_mesh_m${lvl}.nc \
-         --etopo /scratch4/NAGAPE/epic/Wei.Huang/src/starviewergraphcast/data/etopo/ETOPO_2022_v1_60s_N90W180_geoid.nc
-   done
+RUN="uv run --no-project --python 3.12 --exclude-newer 2025-08-15 \
+  --with nnja-ai[complete] --with scipy --with matplotlib --with netcdf4 --with xarray"
 
-4. interpolate to icosahedral grid
+# One radiosonde profile, optimal interpolation in the vertical
+$RUN python test/da_sounding.py
 
-   4.1 interpolate to terrain following height grid:
-       python interpolate_to_terrain_heights.py \
-          --etopo /scratch4/NAGAPE/epic/Wei.Huang/src/starviewergraphcast/data/etopo/ETOPO_2022_v1_60s_N90W180_geoid.nc \
-          --input tmp_20240101_gfs.t00z.pgrb2b.1p00.f000 \
-          --output terrain-regular-grid/gfs.20240101.t00z.1p00.f000.nc
+# Surface temperature, 2D 3D-Var
+$RUN python test/3dvar_spatial.py
 
-   python interpolate2icosahedral.py \
-      --input gfs.20210101.t00z.1p00.f000.nc \
-      --mesh ../graph/graph-grid/global_icosahedral_mesh_m4.nc \
-      --output icosahedral-grid/global_icosahedral_m4.20210101.t00z.1p00.f000.nc
+# Radiosonde temperature, 3D 3D-Var, NetCDF output
+$RUN python test/3dvar_spatial_vertical.py --time 2021-01-01 --output 3dvar_analysis_output.nc
+```
 
-5. pack to Zarr
+`--exclude-newer` pins the packages to August 2025. With the newest packages (December 2026), `nnja-ai` 1.0.0 stops with an error about a missing `OBS_DATE` field.
 
-   python pack_icosahedral_zarr.py -o starviewergraphcast-zarr/global_icosahedral_m4.zarr -c 32 -l 3
+## The 3D-Var method
 
-6. build graph
+The scripts minimize the usual incremental cost function in a preconditioned control variable `v`, where the increment is `dx = L v` and `B = L L^T`:
 
-7. train
+```
+J(v) = 1/2 v^T v + 1/2 (d - H L v)^T R^-1 (d - H L v),    d = y - H(x_b)
+```
 
-   python python training_on_icosahedral_grid.py -c config.yaml
+| | `test/3dvar_spatial.py` | `test/3dvar_spatial_vertical.py` | `traditional/run_gfs_3dvar_pipeline.py` |
+|---|---|---|---|
+| Domain | Regional, surface | Regional, 5 pressure levels | Global, 32 height levels |
+| Variables | T | T | p, T, u, v, q |
+| Background | Idealized | Standard atmosphere | GFS 6 h forecast |
+| Observations | Surface stations | Radiosondes | Radiosondes |
+| B matrix | Gaussian with Gaspari-Cohn localization | Horizontal and vertical parts combined by Kronecker product | Fixed variances with Gaussian smoothing |
+| Quality control | Valid-value filter | Innovation check (5 sigma) | Valid-value and domain filter |
+| Minimizer | L-BFGS-B | L-BFGS-B | L-BFGS-B |
 
-   check GPU performance: nvidia-smi -l 1
+To run the global case, make a GFS background with `data/utils/interpolate_to_heights.py`, then:
 
-   check zarr file:
-      python -c "import xarray as xr; ds = xr.open_zarr('/scratch4/NAGAPE/epic/Wei.Huang/src/starviewergraphcast/data/starviewergraphcast-zarr/global_icosahedral_m4.zarr'); print([v for v in ds.data_vars if 'icosahedral' in v or len(ds[v].dims) >= 2])"
-['elevation', 'face_nodes', 'icosahedral_mesh', 'land_sea_mask', 'p_icosahedral', 'q_icosahedral', 't_icosahedral', 'u_icosahedral', 'v_icosahedral', 'w_icosahedral', 'x_cartesian', 'y_cartesian', 'z_cartesian']
+```bash
+cd traditional
+python fetch_nnja_obs.py --datetime 2023-07-01T12:00:00
+python run_gfs_3dvar_pipeline.py \
+  --bg ../data/regular_grid/gfs.20230701.t06z.1p00.f006.nc \
+  --conv conv_adpupa_NC002001.nc \
+  --output gfs.20230701.t12z.1p00.anal.nc
+```
 
+`fetch_nnja_obs.py` also downloads AMSU-A radiances, but the 3D-Var does not assimilate them yet: the `--amsua` option is accepted and ignored.
 
-8. forecast/inference
+## Background error covariance
 
-   8.0 Prepare a 2-step initial condition NetCDF file for GraphCast from 3D icosahedral inputs.
+| Script | Method |
+|---|---|
+| `bmatrix/generate_bmatrix_nmc.py` | NMC method: 48 h minus 24 h forecasts valid at the same time |
+| `bmatrix/generate_bmatrix_from_analyses.py` | Time anomalies of 6-hourly analyses |
+| `bmatrix/estimate_bmatrix_from_ensemble.py` | Spread across a set of files |
 
-       python make_init.py \
-          -p gim/global_icosahedral_m4.20260131.t18z.1p00.f000.nc \
-          -c gim/global_icosahedral_m4.20260201.t00z.1p00.f000.nc \
-          -o src/init_icosahedral_m4.20260201.t00z.1p00.f000.nc
+## AIDA: the neural network prototype
 
+The network takes a background state, gridded observations with a mask, and static fields. It returns an increment:
 
-   8.1 Make forecast
+```
+x_a = x_b + GNN(x_b, observations, mask, static fields)
+```
 
-       python starviewergraphcast_forecast.py \
-          -c config_inference.yaml \
-          -m lightning_logs/version_6/checkpoints/epoch=1-step=2916.ckpt \
-          -s 12 \
-          -o first_test_forecast.nc
+- **State:** `[ln T, u, v, w, q, ln rho, ln p]`. Logarithms keep temperature, density and pressure positive and make the ideal gas law linear.
+- **Grid:** M6 icosahedral mesh, 40,962 nodes and 32 terrain-following levels. It has no pole singularity.
+- **Network:** 4 message-passing layers with 128 hidden channels and learned edge features.
+- **Loss:** state error, observation misfits, and soft physical penalties such as pressure smoothness, lapse rate and boundary-layer drag.
+- **Satellite operators:** differentiable PyTorch operators turn a temperature profile into brightness temperatures, using a weighting function for each channel. AMSU-A and IASI are switched on in the default configuration. HMS, ATMS, CrIS, SEVIRI, GOES and Himawari are written but have zero weight. They are simplified and do not replace CRTM or RTTOV.
 
-   8.2 check checkpoints
+### What it does not show yet
 
-       python -c "import torch; ckpt = torch.load('lightning_logs/version_7/checkpoints/epoch=1-step=2916.ckpt', map_location='cpu'); print(ckpt['hyper_parameters'])"
+- **The observations are synthetic.** `data/utils/fetch_all_nnja_data.py` downloads NOAA GDAS files but does not decode them. It writes random values around climatological profiles.
+- **The training target is a copy of the background**, so the network is rewarded for changing nothing except where the synthetic observations and penalties pull on it.
 
-   8.3 evaluation
+For both reasons, the scores in `aida/docs/` and in older slides are not evidence of assimilation skill and should not be compared with other systems.
 
-       (anemoi) [Wei.Huang@ufe02 src]$ python ../utils/evaluate_acc.py -t "../data/gim/global_icosahedral_m4.20260201.t12z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260201.t18z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260202.t00z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260202.t06z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260202.t12z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260202.t18z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260203.t00z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260203.t06z.1p00.f000.nc ../data/gim/global_icosahedral_m4.20260203.t12z.1p00.f000.nc" -p forecast_icosahedral_m4.20260201.t00z.1p00.nc
-Loading forecast rollout and ground truth records...
-/scratch4/NAGAPE/epic/Wei.Huang/src/starviewergraphcast/src/../utils/evaluate_acc.py:31: FutureWarning: In a future version of xarray the default value for coords will change from coords='different' to coords='minimal'. This is likely to lead to different results when multiple datasets have matching variables with overlapping values. To opt in to new defaults and get rid of these warnings now use `set_options(use_new_combine_kwarg_defaults=True) or set coords explicitly.
-  self.ds_true = xr.open_mfdataset(
-Aligning matching timestamps across files...
- -> Detected default 1970 timestamps in forecast. Reconstructing real datetimes...
- -> Found 9 aligned overlapping forecast steps for evaluation.
- -> Mapping True Variable Core: 'v_icosahedral'
- -> Mapping Predicted Variable Core: 'v_icosahedral'
+### Running it
 
-Calculating Diurnal-Corrected Anomaly Correlation Coefficient (ACC) step drift...
-===================================================================================================================
-Lead Time       | Forecast Frame (UTC)      | Ground Truth Frame (UTC)  | ACC
-===================================================================================================================
-+12 Hours        | 2026-02-01 12:00:00       | 2026-02-01 12:00:00       | 0.1711
-+18 Hours        | 2026-02-01 18:00:00       | 2026-02-01 18:00:00       | 0.0466
-+24 Hours        | 2026-02-02 00:00:00       | 2026-02-02 00:00:00       | 0.0227
-+30 Hours        | 2026-02-02 06:00:00       | 2026-02-02 06:00:00       | 0.0150
-+36 Hours        | 2026-02-02 12:00:00       | 2026-02-02 12:00:00       | -0.0603
-+42 Hours        | 2026-02-02 18:00:00       | 2026-02-02 18:00:00       | -0.0172
-+48 Hours        | 2026-02-03 00:00:00       | 2026-02-03 00:00:00       | -0.0080
-+54 Hours        | 2026-02-03 06:00:00       | 2026-02-03 06:00:00       | -0.0067
-+60 Hours        | 2026-02-03 12:00:00       | 2026-02-03 12:00:00       | -0.0000
-===================================================================================================================
+The job scripts were written for NOAA HPC. Change the paths in `svg.env` and the paths, account and partition in each script first.
 
+```bash
+# Mesh
+cd graph
+python build_icosahedral_mesh.py -k 6 -o graph-grid
+python append_static_to_icosahedral.py -m graph-grid/global_icosahedral_mesh_m6.nc -e <ETOPO_2022 file>
 
-9. reconstruct lat-lon grid
+# GFS data, then the Zarr store
+cd ../data
+bash get_data.sh
+sbatch pack-data.sh
+sbatch download.slurm        # synthetic observations
 
-   python ../utils/icosahedral2regular.py \
-      -i gim/global_icosahedral_m4.20260201.t00z.1p00.f000.nc \
-      -o reconstructed_global.t00z.1p00.f000.nc
-      -r 1.0
+# Train, then produce an analysis
+cd ../aida
+sbatch training.slurm
+sbatch runaida.slurm         # add --obs_dir in the script to pass observations
+```
 
+## Known issues
 
-   python ../utils/icosahedral2regular.py \
-      -i forecast_icosahedral_m4.20260201.t00z.1p00.nc \
-      -o reconstructed_forecast.20260201.t00z.1p00.nc \
-      -r 1.0
-   
+In `traditional/`, which place observations in the wrong grid cells, so its analyses should not be used yet:
 
-10. compare with original lat-lon grid data
+- NNJA-AI labels pressure levels in Pa (`TMDB_PRLC85000` is 850 hPa), but `fetch_nnja_obs.py` reads them as hPa. Every radiosonde level ends up at the lowest model level.
+- The grid lookup needs ascending coordinates, but GFS latitudes run north to south and the longitudes are wrapped to -180 to 180 without sorting.
+- All reports from the day are used, not only those near the analysis time.
 
-    python ../../utils/plot_comparison.py \
-       --original ../../utils/regular_init_20000701T00.nc \
-       --reconstructed reconstructed_forecast_20000701T00.nc \
-       --image comparison_july_2000_icosahedral_forecast.png \
-       --time_index 0
+In `test/3dvar_spatial_vertical.py`:
 
-11. plot icosahedral gripython ../utils/plot_regular_grid.py -f python ../utils/plot_regular_grid.py -f d data
+- Levels are matched by partial name, so some reports get the wrong level (100 hPa is read as 1000 hPa, and 250 hPa as 500 hPa). The innovation check removes many of them, but not reliably.
+- If no observations load, the script prints a warning and continues with synthetic ones.
 
-    python plot_icosahedral_grid_data.py -f gim/global_icosahedral_m4.20260201.t00z.1p00.f000.nc -v p_icosahedral --height 2
+## Next steps
 
-Opening dataset: gim/global_icosahedral_m4.20260201.t00z.1p00.f000.nc
-Extracting 'p_icosahedral' data at height index 2...
+1. Fix the observation placement in `traditional/` and add a time window.
+2. Feed AIDA the real NNJA-AI observations.
+3. Train AIDA on a 6 h forecast as background and the analysis as target.
+4. Use the estimated B matrix in the 3D-Var, and assimilate AMSU-A.
+5. Verify against independent observations, with 3D-Var as the baseline.
 
-    python ../utils/plot_regular_grid.py -f reconstructed_global.t00z.1p00.f000.nc -v p --height 2
+## Repository layout
 
-    python ../utils/plot_regular_grid.py -f reconstructed_forecast.20260201.t00z.1p00.nc  -v p --height 2
+| Path | Contents |
+|---|---|
+| `test/` | 3D-Var, optimal interpolation and data-access examples on NNJA-AI |
+| `traditional/` | Global 3D-Var with a GFS background |
+| `bmatrix/` | Background error covariance estimation |
+| `aida/` | Neural network, satellite operators, training, analysis, plots |
+| `data/` | GFS download, interpolation, Zarr packing, synthetic observations |
+| `graph/` | Icosahedral mesh construction |
+
+## Author
+
+Wei Huang ([@weihuang-jedi](https://github.com/weihuang-jedi), [@huangwei0123](https://github.com/huangwei0123))
